@@ -22,6 +22,8 @@ if [ -n "${NVMR_BUNDLE-}" ]; then
 elif [ -n "${NVMR_URL-}" ]; then
   src="$(mktemp -d)"
   trap 'rm -rf "$src"' EXIT
+  trap 'rm -rf "$src"; exit 130' INT
+  trap 'rm -rf "$src"; exit 143' TERM
   curl -fsSL "${NVMR_URL}/nvmr-${os}-${arch}.tar.gz" | tar -xz -C "$src"
 else
   echo "install.sh: set NVMR_BUNDLE or NVMR_URL" >&2
@@ -34,9 +36,10 @@ for f in $files; do
   [ -f "$src/$f" ] || { echo "install.sh: missing $src/$f" >&2; exit 1; }
 done
 for f in $files; do
-  cp "$src/$f" "$NVM_DIR/$f.new" && mv "$NVM_DIR/$f.new" "$NVM_DIR/$f"
+  cp "$src/$f" "$NVM_DIR/$f.new.$$"
+  case "$f" in nvmr | nvmr-fetch | nvm-exec) chmod +x "$NVM_DIR/$f.new.$$" ;; esac
+  mv "$NVM_DIR/$f.new.$$" "$NVM_DIR/$f"
 done
-chmod +x "$NVM_DIR/nvmr" "$NVM_DIR/nvmr-fetch" "$NVM_DIR/nvm-exec"
 
 # Profile detection (same order as upstream)
 profile="${PROFILE-}"
@@ -73,8 +76,8 @@ if command -v fish >/dev/null 2>&1; then
   fdir="${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d"
   fish_dir="$(NVM_DIR="$NVM_DIR" fish -N -c 'string escape -- "$NVM_DIR"')"
   if mkdir -p "$fdir" \
-    && { printf 'set -gx NVM_DIR %s\n' "$fish_dir"; cat "$NVM_DIR/nvm.fish"; } >"$fdir/nvm.fish.new" \
-    && mv "$fdir/nvm.fish.new" "$fdir/nvm.fish"; then
+    && { printf 'set -gx NVM_DIR %s\n' "$fish_dir"; cat "$NVM_DIR/nvm.fish"; } >"$fdir/nvm.fish.new.$$" \
+    && mv "$fdir/nvm.fish.new.$$" "$fdir/nvm.fish"; then
     echo "=> fish integration installed to $fdir/nvm.fish"
   fi
 fi

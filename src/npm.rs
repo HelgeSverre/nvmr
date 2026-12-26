@@ -180,12 +180,18 @@ pub fn install_latest(node_version: &str, bindir: Option<&Path>) -> i32 {
     }
     let npm_ver = parse_ver(&npm).unwrap_or_default();
     for step in plan(v, npm_ver) {
+        if crate::install::is_interrupted() {
+            return 130;
+        }
         println!("{}", step.message);
         if let Some(pkg) = step.package {
             if debug {
                 println!("npm install -g {pkg}");
             } else {
                 let _ = npm_cmd(bindir).args(["install", "-g", pkg]).status();
+                if crate::install::is_interrupted() {
+                    return 130;
+                }
             }
         }
     }
@@ -240,12 +246,18 @@ pub fn reinstall(label: &str, src_bin: &Path, target_bin: Option<&Path>) {
             .args(["install", "-g", "--quiet"])
             .args(&installs)
             .status();
+        if crate::install::is_interrupted() {
+            return;
+        }
     }
     println!("Linking global packages from {label}...");
     if links.is_empty() {
         println!("No linked global packages found...");
     } else {
         for l in links.iter().filter(|l| !l.is_empty()) {
+            if crate::install::is_interrupted() {
+                return;
+            }
             let dir = if l.starts_with('/') {
                 l.into()
             } else {

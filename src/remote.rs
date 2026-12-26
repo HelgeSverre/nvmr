@@ -1,6 +1,6 @@
 //! Remote index (`index.tab`), LTS alias maintenance, remote version resolution (§4.5).
 use crate::store::{parse_ver, Store, Ver};
-use std::{env, fs, path::PathBuf, process::Command};
+use std::{env, path::PathBuf, process::Command};
 
 #[derive(Clone)]
 pub struct Row {
@@ -121,11 +121,9 @@ pub fn index(st: &Store) -> Result<Vec<Row>, i32> {
             if !seen.contains(&low) {
                 seen.push(low.clone());
                 latest = true;
-                let dir = st.dir.join("alias/lts");
-                let _ = fs::create_dir_all(&dir);
-                let _ = fs::write(dir.join(&low), format!("{}\n", c[0]));
+                let _ = st.write_alias(&format!("lts/{low}"), c[0]);
                 if seen.len() == 1 {
-                    let _ = fs::write(dir.join("*"), format!("lts/{low}\n"));
+                    let _ = st.write_alias("lts/*", &format!("lts/{low}"));
                 }
             }
         }
@@ -150,18 +148,8 @@ fn sort_unique(rows: &mut Vec<Row>) {
 /// `lts/-N` -> codename; Err(msg, rc).
 pub fn lts_name(st: &Store, arg: &str) -> Result<String, (String, i32)> {
     if let Some(n) = arg.strip_prefix('-').and_then(|n| n.parse::<usize>().ok()) {
-        let mut names: Vec<String> = fs::read_dir(st.dir.join("alias/lts"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|n| n != "*")
-            .collect();
-        names.sort();
-        return names
-            .len()
-            .checked_sub(n + 1)
-            .and_then(|i| names.get(i).cloned())
+        return st
+            .lts_minus(n)
             .ok_or(("That many LTS releases do not exist yet.".into(), 2));
     }
     if arg != arg.to_lowercase() {

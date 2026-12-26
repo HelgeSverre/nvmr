@@ -11,29 +11,39 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::exit;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Once;
 
-/// The extraction directory to remove when Ctrl-C arrives. The handler is installed only once:
-/// `ctrlc` does not replace an already-installed handler.
-static INTERRUPT_CLEANUP: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static IN_EXTRACT: AtomicBool = AtomicBool::new(false);
+static CTRLC_INIT: Once = Once::new();
 
-fn configure_interrupt_cleanup(path: Option<PathBuf>) {
-    let cleanup = INTERRUPT_CLEANUP.get_or_init(|| {
-        let cleanup = Mutex::new(None::<PathBuf>);
+fn install_ctrlc_handler() {
+    CTRLC_INIT.call_once(|| {
         let _ = ctrlc::set_handler(|| {
-            if let Some(cleanup) = INTERRUPT_CLEANUP.get() {
-                if let Ok(path) = cleanup.lock() {
-                    if let Some(path) = path.as_ref() {
-                        let _ = fs::remove_dir_all(path);
-                    }
-                }
+            INTERRUPTED.store(true, Ordering::SeqCst);
+            // During download (not extracting), exit immediately so blocked socket reads abort
+            // promptly while keeping the `.part` file intact for `Range:` resume. During
+            // extraction, the main thread observes `INTERRUPTED` via `InterruptibleReader`,
+            // stops creating files, cleans up `files/`, and exits 130 without a thread race.
+            if !IN_EXTRACT.load(Ordering::SeqCst) {
+                exit(130);
             }
-            exit(130);
         });
-        cleanup
     });
-    if let Ok(mut cleanup) = cleanup.lock() {
-        *cleanup = path;
+}
+
+struct InterruptibleReader<R> {
+    inner: R,
+}
+
+impl<R: Read> Read for InterruptibleReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if INTERRUPTED.load(Ordering::Relaxed) {
+            // Do not use ErrorKind::Interrupted: std::io::copy and tar retry EINTR in a loop.
+            return Err(std::io::Error::other("interrupted"));
+        }
+        self.inner.read(buf)
     }
 }
 
@@ -116,29 +126,33 @@ fn http_get(url: &str) -> Result<Vec<u8>, i32> {
 }
 
 fn download(url: &str, dest: &Path, progress: bool) -> Result<String, i32> {
-    // A download keeps its partial tarball for `Range:` resume.
-    configure_interrupt_cleanup(None);
-    let mut have = fs::metadata(dest).map_or(0, |m| m.len());
-    let mut req = request(url);
-    if have > 0 {
-        req = req.header("Range", format!("bytes={have}-"));
-    }
-    let mut resp = req.call().map_err(|_| {
-        eprintln!("download from {url} failed");
-        4
-    })?;
-    let st = resp.status().as_u16();
-    if st == 416 {
-        let _ = fs::remove_file(dest);
-        return download(url, dest, progress);
-    }
-    if st >= 400 {
-        // curl --fail prints its own error line first
-        eprintln!("curl: (22) The requested URL returned error: {st}");
-        eprintln!("download from {url} failed");
-        return Err(4);
-    }
-    let resumed = st == 206;
+    // A download writes to a `.part` file and keeps it on Ctrl-C for `Range:` resume.
+    install_ctrlc_handler();
+    let mut retried_416 = false;
+    let (mut have, mut resp) = loop {
+        let have = fs::metadata(dest).map_or(0, |m| m.len());
+        let mut req = request(url);
+        if have > 0 {
+            req = req.header("Range", format!("bytes={have}-"));
+        }
+        let resp = req.call().map_err(|_| {
+            eprintln!("download from {url} failed");
+            4
+        })?;
+        let st = resp.status().as_u16();
+        if st == 416 && have > 0 && !retried_416 && fs::remove_file(dest).is_ok() {
+            retried_416 = true;
+            continue;
+        }
+        if st >= 400 {
+            // curl --fail prints its own error line first
+            eprintln!("curl: (22) The requested URL returned error: {st}");
+            eprintln!("download from {url} failed");
+            return Err(4);
+        }
+        break (have, resp);
+    };
+    let resumed = resp.status().as_u16() == 206;
     let mut f = if resumed {
         fs::OpenOptions::new()
             .append(true)
@@ -154,6 +168,9 @@ fn download(url: &str, dest: &Path, progress: bool) -> Result<String, i32> {
     let mut done = have;
     let mut last = 0u64;
     loop {
+        if INTERRUPTED.load(Ordering::Relaxed) {
+            return Err(130);
+        }
         let n = rd.read(&mut buf).map_err(|_| 4)?;
         if n == 0 {
             break;
@@ -188,28 +205,40 @@ fn sha_file(p: &Path) -> std::io::Result<String> {
 }
 
 fn extract(tarball: &Path, into: &Path) -> Result<(), i32> {
-    let f = File::open(tarball).map_err(|_| 1)?;
+    let f = InterruptibleReader {
+        inner: File::open(tarball).map_err(|_| 1)?,
+    };
     let dec: Box<dyn Read> = if tarball.to_string_lossy().ends_with(".xz") {
         Box::new(liblzma::read::XzDecoder::new(f))
     } else {
         Box::new(flate2::read::GzDecoder::new(f))
     };
-    let mut ar = tar::Archive::new(dec);
+    let mut ar = tar::Archive::new(InterruptibleReader { inner: dec });
     ar.set_preserve_permissions(true);
     ar.set_unpack_xattrs(false);
     ar.set_preserve_ownerships(false);
-    for e in ar.entries().map_err(|_| 1)? {
-        let mut e = e.map_err(|_| 1)?;
-        let p = e.path().map_err(|_| 1)?.into_owned();
+    let map_err = |_| {
+        if INTERRUPTED.load(Ordering::SeqCst) {
+            130
+        } else {
+            1
+        }
+    };
+    for e in ar.entries().map_err(map_err)? {
+        if INTERRUPTED.load(Ordering::SeqCst) {
+            return Err(130);
+        }
+        let mut e = e.map_err(map_err)?;
+        let p = e.path().map_err(map_err)?.into_owned();
         let stripped: PathBuf = p.components().skip(1).collect();
         if stripped.as_os_str().is_empty() || stripped.components().any(|c| c.as_os_str() == "..") {
             continue;
         }
         let out = into.join(stripped);
         if let Some(d) = out.parent() {
-            fs::create_dir_all(d).map_err(|_| 1)?;
+            fs::create_dir_all(d).map_err(map_err)?;
         }
-        e.unpack(&out).map_err(|_| 1)?;
+        e.unpack(&out).map_err(map_err)?;
     }
     Ok(())
 }
@@ -279,7 +308,7 @@ fn install(opts: &Install) -> i32 {
         .join(if source { ".cache/src" } else { ".cache/bin" })
         .join(&slug);
     let tarball = cdir.join(&file);
-    let _ = fs::create_dir_all(&cdir);
+    let part = cdir.join(format!("{file}.part"));
     let url = format!("{mirror}/{ver}/{file}");
 
     let want = if offline {
@@ -331,36 +360,57 @@ fn install(opts: &Install) -> i32 {
         return 4;
     }
     if !have_cache {
+        if fs::create_dir_all(&cdir).is_err() {
+            return 1;
+        }
         eprintln!("Downloading {url}...");
-        let got = match download(&url, &tarball, progress) {
+        let got = match download(&url, &part, progress) {
             Ok(g) => g,
             Err(c) => return c,
         };
         eprintln!("Computing checksum with sha256sum");
         match want {
-            Some(w) if w == got => eprintln!("Checksums matched!"),
+            Some(w) if w == got => {
+                eprintln!("Checksums matched!");
+                if fs::rename(&part, &tarball).is_err() {
+                    return 1;
+                }
+            }
             Some(w) => {
+                let _ = fs::remove_file(&part);
                 eprintln!("Checksums do not match: '{got}' found, '{w}' expected.");
                 return 6;
             }
             None => {
+                let _ = fs::remove_file(&part);
                 eprintln!("Checksums do not match: '{got}' found, '' expected.");
                 return 6;
             }
         }
     }
     let files = cdir.join("files");
+    // Ctrl-C: main thread aborts extract via `INTERRUPTED`, removes `files/`, keeps verified tarball.
+    // Enable cooperative mode before creating `files/` and keep it through the rest of `install()`
+    // so a second Ctrl-C during `remove_dir_all(&files)` or `rename` cannot abort cleanup mid-way.
+    install_ctrlc_handler();
+    IN_EXTRACT.store(true, Ordering::SeqCst);
     let _ = fs::remove_dir_all(&files);
     if fs::create_dir_all(&files).is_err() {
         return 1;
     }
-    // Ctrl-C: drop the half-extracted tree, keep the verified tarball for next time.
-    configure_interrupt_cleanup(Some(files.clone()));
-    if extract(&tarball, &files).is_err() {
+    let ex = extract(&tarball, &files);
+    if let Err(c) = ex {
         let _ = fs::remove_dir_all(&files);
-        return 1;
+        return if INTERRUPTED.load(Ordering::SeqCst) {
+            130
+        } else {
+            c
+        };
     }
-    configure_interrupt_cleanup(None);
+    if INTERRUPTED.load(Ordering::SeqCst) {
+        let _ = fs::remove_dir_all(&files);
+        return 130;
+    }
     let Some(vdir) = opts.dest else {
         return 0; // source build: the caller builds in `files/`
     };
@@ -402,4 +452,124 @@ fn main() {
         }
     };
     exit(rc);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    #[test]
+    fn download_resumes_with_range_header_and_416_retries_once() {
+        let payload = b"hello world from nvmr-fetch resume test!".to_vec();
+        let seen_ranges: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(vec![]));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let payload_srv = payload.clone();
+        let ranges_srv = seen_ranges.clone();
+
+        let srv = thread::spawn(move || {
+            for idx in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let mut range = None;
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("range") {
+                            range = Some(v.trim().to_string());
+                        }
+                    }
+                }
+                ranges_srv.lock().unwrap().push(range.clone());
+                match idx {
+                    0 => {
+                        // 206 resume from byte 5
+                        let rest = &payload_srv[5..];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            rest.len()
+                        );
+                        stream.write_all(hdr.as_bytes()).unwrap();
+                        stream.write_all(rest).unwrap();
+                    }
+                    1 => {
+                        // 416 when have > 0 -> should retry once without Range
+                        stream
+                            .write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .unwrap();
+                    }
+                    2 => {
+                        // retry after 416 -> 200 full body
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload_srv.len()
+                        );
+                        stream.write_all(hdr.as_bytes()).unwrap();
+                        stream.write_all(&payload_srv).unwrap();
+                    }
+                    _ => {
+                        // 416 on non-Range request -> must NOT recurse
+                        stream
+                            .write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .unwrap();
+                    }
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("nvmr-fetch-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let url = format!("http://127.0.0.1:{port}/node.tar.xz");
+
+        // 1) Resume from 5-byte .part file
+        let p1 = dir.join("a.part");
+        fs::write(&p1, &payload[..5]).unwrap();
+        let sha1 = download(&url, &p1, false).unwrap();
+        assert_eq!(fs::read(&p1).unwrap(), payload);
+
+        // 2) 416 on oversized .part retries once without Range and succeeds
+        let p2 = dir.join("b.part");
+        fs::write(&p2, vec![b'x'; 100]).unwrap();
+        let sha2 = download(&url, &p2, false).unwrap();
+        assert_eq!(sha1, sha2);
+        assert_eq!(fs::read(&p2).unwrap(), payload);
+
+        // 3) 416 with no existing file fails immediately without recursing
+        let p3 = dir.join("c.part");
+        assert_eq!(download(&url, &p3, false), Err(4));
+
+        srv.join().unwrap();
+        let ranges = seen_ranges.lock().unwrap();
+        assert_eq!(
+            ranges.as_slice(),
+            &[
+                Some("bytes=5-".to_string()),
+                Some("bytes=100-".to_string()),
+                None,
+                None,
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interruptible_reader_aborts_when_flag_set() {
+        INTERRUPTED.store(true, Ordering::SeqCst);
+        let mut r = InterruptibleReader {
+            inner: &b"abcdef"[..],
+        };
+        let mut buf = [0u8; 4];
+        let err = r.read(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        INTERRUPTED.store(false, Ordering::SeqCst);
+    }
 }

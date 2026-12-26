@@ -32,14 +32,17 @@ fi
 nvm() {
   if [ "$#" -lt 1 ]; then set -- --help; fi
   if [ -n "${__NVM_LAZY_PENDING-}" ]; then __nvm_lazy_load; fi
-  if [ -n "$__nvm_fast" ]; then
+  __nvm_tmp=
+  if [ -n "$__nvm_fast" ] && [ "${ZSH_SUBSHELL:-0}" = 0 ] && [ "${BASHPID:-$$}" = "$$" ]; then
     # One spawn per call: nvmr queues shell statements in a per-shell file (truncated by the shell, no mktemp/rm).
     __nvm_ef="$NVM_DIR/.cache/eval.$$"
   else
+    __nvm_tmp=1
     if ! __nvm_ef="$(command mktemp "${TMPDIR:-/tmp}/nvm-eval.XXXXXX" 2>/dev/null)"; then
       # $TMPDIR may be unset, bogus or point at a read-only mount with /tmp still usable.
       __nvm_ef="$(command mktemp "/tmp/nvm-eval.XXXXXX" 2>/dev/null)" || {
         nvm_err 'nvm: could not create a temporary eval file (mktemp failed; check $TMPDIR)'
+        unset __nvm_tmp
         return 1
       }
     fi
@@ -53,8 +56,9 @@ nvm() {
     command "${NVMR_EXE:-$NVM_DIR/nvmr}" "$@"
   __nvm_rc=$?
   unset __nvm_shell
-  if [ -s "$__nvm_ef" ]; then . "$__nvm_ef"; : >"$__nvm_ef"; fi
-  if [ -z "$__nvm_fast" ]; then command rm -f "$__nvm_ef"; fi
+  if [ -s "$__nvm_ef" ]; then . "$__nvm_ef"; : >|"$__nvm_ef"; fi
+  if [ -n "$__nvm_tmp" ]; then command rm -f "$__nvm_ef"; fi
+  unset __nvm_tmp
   return $__nvm_rc
 }
 
@@ -76,6 +80,9 @@ nvm_find_nvmrc() {
 # Directory-change hook. The common no-.nvmrc case can stay in the shell when
 # there is no default, or when an exact default version is already first on PATH.
 nvm_auto_cd() {
+  if [ -n "${ZSH_VERSION-}" ]; then
+    setopt local_options null_glob
+  fi
   __nvm_cd_d=$PWD
   while :; do
     if [ -f "$__nvm_cd_d/.nvmrc" ]; then
@@ -154,11 +161,14 @@ nvm_rc_version() {
 # --- lazy mode (spec §9.3) ---
 __nvm_lazy_load() {
   unset __NVM_LAZY_PENDING
-  if [ "${IFS+x}" = x ]; then __nvm_lazy_had_ifs=1; __nvm_lazy_ifs=$IFS; else __nvm_lazy_had_ifs=; fi
-  IFS=' '
-  for __nvm_c in ${NVM_LAZY_CMDS:-node npm npx corepack yarn pnpm}; do unset -f "$__nvm_c" 2>/dev/null; done
-  if [ -n "$__nvm_lazy_had_ifs" ]; then IFS=$__nvm_lazy_ifs; else unset IFS; fi
-  unset __nvm_c __nvm_lazy_ifs __nvm_lazy_had_ifs
+  __nvm_lazy_list="${NVM_LAZY_CMDS:-node npm npx corepack yarn pnpm} "
+  while [ -n "$__nvm_lazy_list" ]; do
+    __nvm_c="${__nvm_lazy_list%% *}"
+    __nvm_lazy_list="${__nvm_lazy_list#* }"
+    [ -n "$__nvm_c" ] || continue
+    unset -f "$__nvm_c" 2>/dev/null
+  done
+  unset __nvm_c __nvm_lazy_list
   nvm __auto use >/dev/null 2>&1
 }
 __nvm_lazy_stub() {
@@ -191,13 +201,14 @@ case "$__nvm_mode" in
         __NVM_LAZY_PENDING=1
       fi
       if [ -n "${__NVM_LAZY_PENDING-}" ]; then
-        if [ "${IFS+x}" = x ]; then __nvm_lazy_had_ifs=1; __nvm_lazy_ifs=$IFS; else __nvm_lazy_had_ifs=; fi
-        IFS=' '
-        for __nvm_c in ${NVM_LAZY_CMDS:-node npm npx corepack yarn pnpm}; do
+        __nvm_lazy_list="${NVM_LAZY_CMDS:-node npm npx corepack yarn pnpm} "
+        while [ -n "$__nvm_lazy_list" ]; do
+          __nvm_c="${__nvm_lazy_list%% *}"
+          __nvm_lazy_list="${__nvm_lazy_list#* }"
+          [ -n "$__nvm_c" ] || continue
           eval "${__nvm_c}() { __nvm_lazy_stub ${__nvm_c} \"\$@\"; }"
         done
-        if [ -n "$__nvm_lazy_had_ifs" ]; then IFS=$__nvm_lazy_ifs; else unset IFS; fi
-        unset __nvm_c __nvm_lazy_ifs __nvm_lazy_had_ifs
+        unset __nvm_c __nvm_lazy_list
       fi
     else
       nvm __auto use >/dev/null

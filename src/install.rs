@@ -6,8 +6,8 @@ use std::{env, fs};
 
 use crate::store::{ensure_v, parse_ver};
 use crate::{
-    cmd_alias, cmd_unalias, cmd_use, lts_filter, npm, print_alias, rc_version, remote,
-    walk_aliases, Ctx, HELP_HINT,
+    cmd_alias, cmd_unalias, cmd_use, lts_filter, npm, print_alias, rc_version, remote, Ctx,
+    HELP_HINT,
 };
 
 pub fn cmd_install(cx: &mut Ctx, rest: &[String]) -> i32 {
@@ -115,12 +115,6 @@ pub fn cmd_install(cx: &mut Ctx, rest: &[String]) -> i32 {
         }
         bin_only = true;
     }
-    if set_default && alias.is_some() {
-        eprintln!(
-            "--default and --alias are mutually exclusive, and may not be provided more than once"
-        );
-        return 6;
-    }
     if version.is_none() {
         match &flags_lts {
             Some(n) if n == "*" => println!("Installing latest LTS version."),
@@ -155,7 +149,7 @@ pub fn cmd_install(cx: &mut Ctx, rest: &[String]) -> i32 {
     };
     let offline = passthru.iter().any(|a| a == "--offline");
     if offline && version.is_none() {
-        if let Some(n) = &flags_lts {
+        if let Some(n) = &lts_for_resolve {
             if cx.st.read_alias(&format!("lts/{n}")).is_none() {
                 eprintln!("LTS alias '{n}' not found locally. Run `nvm ls-remote --lts` first to populate LTS aliases.");
                 return 3;
@@ -163,11 +157,21 @@ pub fn cmd_install(cx: &mut Ctx, rest: &[String]) -> i32 {
         }
     }
     let chosen: Option<String> = if offline {
-        let pat = version.clone().unwrap_or_else(|| "lts/*".into());
+        let pat = version
+            .clone()
+            .unwrap_or_else(|| match lts_for_resolve.as_deref() {
+                Some("*") | None => "lts/*".into(),
+                Some(n) => format!("lts/{n}"),
+            });
         if let Ok(v) = cx.st.version(&pat) {
             Some(v)
         } else {
-            let p = ensure_v(&pat);
+            let resolved = cx
+                .st
+                .resolve_alias(&pat)
+                .filter(|t| t != "∞")
+                .unwrap_or(pat);
+            let p = ensure_v(&resolved);
             let pfx = format!("{}.", p.trim_end_matches('.'));
             cx.st
                 .cached()
@@ -226,7 +230,8 @@ pub fn cmd_install(cx: &mut Ctx, rest: &[String]) -> i32 {
     }
     let valid = |cx: &Ctx| cx.st.is_installed(&ver);
     let mut rc = 0;
-    let was_installed = valid(cx);
+    let mut was_installed = valid(cx);
+    let mut _lock: Option<InstallLock> = None;
     if was_installed {
         eprintln!("{ver} is already installed.");
     } else {
@@ -257,50 +262,55 @@ pub fn cmd_install(cx: &mut Ctx, rest: &[String]) -> i32 {
             }
         }
         if !hooked {
-            let _lock = match InstallLock::acquire(cx, &ver) {
+            // Ctrl-C reaches the whole foreground process group. The children (nvmr-fetch, make, npm)
+            // clean up and exit; nvmr survives the signal so the lock below is released instead of going stale.
+            let _ = ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::SeqCst));
+            _lock = Some(match InstallLock::acquire(cx, &ver) {
                 Ok(l) => l,
                 Err(c) => return c,
-            };
-            // Ctrl-C reaches the whole foreground process group. The children (nvmr-fetch, make) clean up and
-            // exit; nvmr survives the signal so the lock above is released instead of going stale.
-            let _ = ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::SeqCst));
-            let interrupted = || INTERRUPTED.load(Ordering::SeqCst);
-            let binary_ok = parse_ver(&ver).is_some_and(|v| v >= (0, 8, 6));
-            let mut code: i32 = -1;
-            if !src_only && binary_ok {
-                println!("Downloading and installing node {ver}...");
-                code = fetch(cx, &ver, Some(&cx.st.version_dir(&ver)), &passthru);
-                if interrupted() {
-                    return 130;
+            });
+            // Re-check after acquiring the lock: a concurrent install may have finished while we waited.
+            if valid(cx) {
+                was_installed = true;
+                eprintln!("{ver} is already installed.");
+            } else {
+                let binary_ok = parse_ver(&ver).is_some_and(|v| v >= (0, 8, 6));
+                let mut code: i32 = -1;
+                if !src_only && binary_ok {
+                    println!("Downloading and installing node {ver}...");
+                    code = fetch(cx, &ver, Some(&cx.st.version_dir(&ver)), &passthru);
+                    if is_interrupted() {
+                        return 130;
+                    }
+                    if code != 0 {
+                        if bin_only {
+                            eprintln!("Binary download failed. Download from source aborted.");
+                            return 2;
+                        }
+                        eprintln!("Binary download failed, trying source.");
+                    }
+                } else if bin_only {
+                    eprintln!("Binary download is not available for {ver}");
+                    code = 3;
+                }
+                if code != 0 && !bin_only {
+                    let j = match jobs {
+                        Some(j) => j,
+                        None => make_jobs(None).unwrap_or(1),
+                    };
+                    // upstream keeps the result in a shell variable, so later installs in this shell skip detection
+                    cx.ev.export("NVM_MAKE_JOBS", &j.to_string());
+                    code = build_from_source(cx, &ver, j, &extra, &passthru);
+                    if is_interrupted() {
+                        return 130;
+                    }
                 }
                 if code != 0 {
-                    if bin_only {
-                        eprintln!("Binary download failed. Download from source aborted.");
-                        return 2;
-                    }
-                    eprintln!("Binary download failed, trying source.");
+                    return code;
                 }
-            } else if bin_only {
-                eprintln!("Binary download is not available for {ver}");
-                code = 3;
-            }
-            if code != 0 && !bin_only {
-                let j = match jobs {
-                    Some(j) => j,
-                    None => make_jobs(None).unwrap_or(1),
-                };
-                // upstream keeps the result in a shell variable, so later installs in this shell skip detection
-                cx.ev.export("NVM_MAKE_JOBS", &j.to_string());
-                code = build_from_source(cx, &ver, j, &extra, &passthru);
-                if interrupted() {
-                    return 130;
-                }
-            }
-            if code != 0 {
-                return code;
             }
         }
-        if !valid(cx) {
+        if !was_installed && !valid(cx) {
             eprintln!(
                 "The install of {ver} reported success but failed verification; not activating it."
             );
@@ -314,12 +324,9 @@ pub fn cmd_install(cx: &mut Ctx, rest: &[String]) -> i32 {
     }
     let bindir = cx.st.version_dir(&ver).join("bin");
     let ensure_default = |cx: &mut Ctx| {
-        if cx.st.read_alias("default").is_none() {
-            let _ = fs::create_dir_all(cx.st.dir.join("alias"));
-            if fs::write(cx.st.alias_path("default"), format!("{typed}\n")).is_ok() {
-                print!("Creating default alias: ");
-                print_alias(cx, "default", &typed);
-            }
+        if cx.st.read_alias("default").is_none() && cx.st.write_alias("default", &typed).is_ok() {
+            print!("Creating default alias: ");
+            print_alias(cx, "default", &typed);
         }
     };
     if !was_installed {
@@ -327,12 +334,18 @@ pub fn cmd_install(cx: &mut Ctx, rest: &[String]) -> i32 {
     }
     if latest_npm {
         let c = npm::install_latest(&ver, Some(&bindir));
+        if is_interrupted() {
+            return 130;
+        }
         if c != 0 {
             rc = c;
         }
     }
     if !skip_pkgs {
         let c = npm::install_default_packages(&cx.st.dir, &bindir);
+        if is_interrupted() {
+            return 130;
+        }
         if c != 0 {
             rc = c;
         }
@@ -341,15 +354,18 @@ pub fn cmd_install(cx: &mut Ctx, rest: &[String]) -> i32 {
         if src == ver {
             eprintln!("Can not reinstall packages from the current version of node.");
             rc = 2;
-        } else {
-            npm::reinstall(&src, &cx.st.version_dir(&src).join("bin"), Some(&bindir));
+        } else if let Some(src_bin) = cx.st.bin_dir(&src) {
+            npm::reinstall(&src, &src_bin, Some(&bindir));
+        }
+        if is_interrupted() {
+            return 130;
         }
     }
     if was_installed {
         ensure_default(cx);
     }
     if set_default {
-        let _ = fs::write(cx.st.alias_path("default"), format!("{typed}\n"));
+        let _ = cx.st.write_alias("default", &typed);
         print_alias(cx, "default", &typed);
     }
     if save {
@@ -397,16 +413,11 @@ pub fn cmd_uninstall(cx: &mut Ctx, rest: &[String]) -> i32 {
     };
     let arg = match (&lts, &pat) {
         (_, Some(p)) => p.clone(),
-        (Some(n), None) => format!("lts/{}", if n == "*" { "*" } else { n }),
+        (Some(n), None) => format!("lts/{n}"),
         _ => {
             eprintln!("Usage: nvm uninstall <version>\n       nvm uninstall --lts\n       nvm uninstall --lts=<LTS name>\n  {HELP_HINT}");
             return 127;
         }
-    };
-    let arg = if lts.is_some() && pat.is_none() {
-        arg
-    } else {
-        pat.clone().unwrap_or(arg)
     };
     let shown = if pat.is_none() {
         rest.iter()
@@ -420,12 +431,16 @@ pub fn cmd_uninstall(cx: &mut Ctx, rest: &[String]) -> i32 {
         eprintln!("Version '{shown}' is not installed.");
         return 0;
     };
-    if !cx.st.is_installed(&ver) {
+    if ver == "system" || !cx.st.is_installed(&ver) {
         // as above: upstream echoes the raw argument (`PATTERN`), not the normalized form
-        eprintln!("Version '{ver}' (inferred from {shown}) is not installed.");
+        if ver == shown {
+            eprintln!("Version '{shown}' is not installed.");
+        } else {
+            eprintln!("Version '{ver}' (inferred from {shown}) is not installed.");
+        }
         return 0;
     }
-    if cx.st.ls_current(&env::var("PATH").unwrap_or_default()) == ver {
+    if cx.st.current() == ver {
         // upstream prints the argument as typed here (`PATTERN`), not the normalized `lts/…` form
         let what = if ver.starts_with("iojs-") {
             "io.js"
@@ -437,7 +452,14 @@ pub fn cmd_uninstall(cx: &mut Ctx, rest: &[String]) -> i32 {
         );
         return 1;
     }
-    let _ = fs::remove_dir_all(cx.st.version_dir(&ver));
+    let vd = cx.st.version_dir(&ver);
+    if let Err(e) = fs::remove_dir_all(&vd) {
+        eprintln!(
+            "Cannot uninstall {ver}: failed to remove {} ({e})",
+            vd.display()
+        );
+        return 1;
+    }
     let (flavour, num) = match ver.strip_prefix("iojs-") {
         Some(b) => ("iojs", b),
         None => ("node", ver.as_str()),
@@ -461,10 +483,7 @@ pub fn cmd_uninstall(cx: &mut Ctx, rest: &[String]) -> i32 {
     // top-level glob. Alias files under `alias/lts/` sit in a subdirectory and must survive
     // uninstall, even when they name the removed version. Content matching (comments included)
     // is upstream's own substring grep and stays as-is.
-    let mut names = vec![];
-    walk_aliases(&cx.st.dir.join("alias"), "", &mut names);
-    names.sort();
-    for n in names {
+    for n in cx.st.alias_names() {
         if n.contains('/') {
             continue;
         }
@@ -477,13 +496,20 @@ pub fn cmd_uninstall(cx: &mut Ctx, rest: &[String]) -> i32 {
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
+pub(crate) fn is_interrupted() -> bool {
+    INTERRUPTED.load(Ordering::SeqCst)
+}
+
 /// Per-version advisory install lock (`mkdir` is atomic), removed on drop (§6.1 step 2).
 struct InstallLock(Option<PathBuf>);
 
 impl InstallLock {
     fn acquire(cx: &Ctx, ver: &str) -> Result<InstallLock, i32> {
-        let root = cx.st.dir.join(".cache/locks");
-        if fs::create_dir_all(&root).is_err() {
+        Self::acquire_in(&cx.st.dir.join(".cache/locks"), ver)
+    }
+
+    fn acquire_in(root: &Path, ver: &str) -> Result<InstallLock, i32> {
+        if fs::create_dir_all(root).is_err() {
             return Ok(InstallLock(None));
         }
         let name: String = ver
@@ -496,7 +522,7 @@ impl InstallLock {
                 }
             })
             .collect();
-        let lock = root.join(name);
+        let lock = root.join(&name);
         let timeout: u64 = env::var("NVM_INSTALL_LOCK_TIMEOUT")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -506,33 +532,66 @@ impl InstallLock {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
         let (mut waited, mut announced) = (0u64, false);
-        while fs::create_dir(&lock).is_err() {
-            if stale > 0 {
-                let old = fs::metadata(&lock)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.elapsed().ok())
-                    .is_some_and(|a| a.as_secs() > stale * 60);
-                if old {
-                    eprintln!(
-                        "Removing stale install lock for {ver} (older than {stale} minute(s))"
-                    );
-                    let _ = fs::remove_dir_all(&lock);
+        loop {
+            if is_interrupted() {
+                return Err(130);
+            }
+            match fs::create_dir(&lock) {
+                Ok(()) => return Ok(InstallLock(Some(lock))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // Parent `.cache/locks` was removed (e.g. `nvm cache clear`); recreate and retry.
+                    if fs::create_dir_all(root).is_err() {
+                        return Ok(InstallLock(None));
+                    }
                     continue;
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if stale > 0 {
+                        let is_stale = |p: &Path| {
+                            fs::metadata(p)
+                                .and_then(|m| m.modified())
+                                .ok()
+                                .and_then(|t| t.elapsed().ok())
+                                .is_some_and(|a| a.as_secs() > stale * 60)
+                        };
+                        if is_stale(&lock) {
+                            // Serialize stale-lock inspection + removal + re-acquisition under a
+                            // short-lived `.steal-<name>` mkdir lock to prevent ABA races.
+                            let steal_guard = root.join(format!(".steal-{name}"));
+                            if fs::create_dir(&steal_guard).is_ok() {
+                                let stolen = if is_stale(&lock) {
+                                    eprintln!(
+                                        "Removing stale install lock for {ver} (older than {stale} minute(s))"
+                                    );
+                                    fs::remove_dir_all(&lock).is_ok()
+                                        && fs::create_dir(&lock).is_ok()
+                                } else {
+                                    false
+                                };
+                                let _ = fs::remove_dir(&steal_guard);
+                                if stolen {
+                                    return Ok(InstallLock(Some(lock)));
+                                }
+                            }
+                        }
+                    }
+                    if is_interrupted() {
+                        return Err(130);
+                    }
+                    if waited >= timeout {
+                        eprintln!("Timed out after {timeout}s waiting for another install of {ver} to finish.\nIf no other install is running, remove {} and try again.", lock.display());
+                        return Err(1);
+                    }
+                    if !announced {
+                        eprintln!("Waiting for another install of {ver} to finish...");
+                        announced = true;
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    waited += 1;
+                }
+                Err(_) => return Ok(InstallLock(None)),
             }
-            if waited >= timeout {
-                eprintln!("Timed out after {timeout}s waiting for another install of {ver} to finish.\nIf no other install is running, remove {} and try again.", lock.display());
-                return Err(1);
-            }
-            if !announced {
-                eprintln!("Waiting for another install of {ver} to finish...");
-                announced = true;
-            }
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            waited += 1;
         }
-        Ok(InstallLock(Some(lock)))
     }
 }
 
@@ -694,4 +753,38 @@ fn build_from_source(
         return 1;
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_lock_falls_back_immediately_when_locks_root_is_not_a_dir() {
+        let d = std::env::temp_dir().join(format!("nvmr-lock-file-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let _ = fs::remove_file(&d);
+        fs::write(&d, b"not a dir").unwrap();
+
+        let start = std::time::Instant::now();
+        let lock = InstallLock::acquire_in(&d, "v22.12.0").unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        assert!(lock.0.is_none());
+
+        let _ = fs::remove_file(&d);
+    }
+
+    #[test]
+    fn install_lock_acquires_and_drops_cleanly() {
+        let d = std::env::temp_dir().join(format!("nvmr-lock-ok-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let lock_path = d.join("v22.12.0");
+        {
+            let lock = InstallLock::acquire_in(&d, "v22.12.0").unwrap();
+            assert_eq!(lock.0.as_deref(), Some(lock_path.as_path()));
+            assert!(lock_path.is_dir());
+        }
+        assert!(!lock_path.exists());
+        let _ = fs::remove_dir_all(&d);
+    }
 }

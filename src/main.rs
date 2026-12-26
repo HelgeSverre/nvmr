@@ -13,7 +13,7 @@ use std::process::{exit, Command};
 use std::time::Instant;
 use std::{env, fs};
 
-use eval::{flush_eval, Eval};
+use eval::Eval;
 use install::{cmd_install, cmd_uninstall};
 use store::{ensure_v, find_nvmrc, parse_nvmrc, Store};
 
@@ -41,7 +41,7 @@ fn main() {
     let setup = start.elapsed();
     let rc = run(&mut cx, &args);
     let command = start.elapsed();
-    flush_eval(&cx.ev.buf);
+    cx.ev.flush();
     let _ = std::io::stdout().flush();
     if env::var_os("NVM_TIMINGS").is_some_and(|v| v == "1") {
         let total = start.elapsed();
@@ -77,10 +77,7 @@ fn run(cx: &mut Ctx, args: &[String]) -> i32 {
             0
         }
         "current" => {
-            println!(
-                "{}",
-                cx.st.ls_current(&env::var("PATH").unwrap_or_default())
-            );
+            println!("{}", cx.st.current());
             0
         }
         "version" => cmd_version(cx, rest),
@@ -157,11 +154,11 @@ fn run(cx: &mut Ctx, args: &[String]) -> i32 {
         }
         "unload" => {
             let _ = cmd_deactivate(cx, &["--silent".to_string()]);
-            cx.ev.buf += &if cx.ev.shell == "fish" {
-                "functions -e nvm\n".to_string()
+            cx.ev.push_raw(if cx.ev.shell == "fish" {
+                "functions -e nvm __nvm_cd __nvmr_exe nvm_find_up nvm_find_nvmrc nvm_ls_current nvm_version\n"
             } else {
-                "unset -f nvm nvm_find_up nvm_find_nvmrc nvm_auto_cd nvm_ls_current nvm_version nvm_rc_version 2>/dev/null\n".to_string()
-            };
+                "unset -f nvm nvm_find_up nvm_find_nvmrc nvm_auto_cd nvm_ls_current nvm_version nvm_rc_version 2>/dev/null\n"
+            });
             for v in [
                 "NVM_NODEJS_ORG_MIRROR",
                 "NVM_IOJS_ORG_MIRROR",
@@ -183,9 +180,9 @@ fn run(cx: &mut Ctx, args: &[String]) -> i32 {
                 eprintln!("Usage: nvm install-latest-npm\n  {HELP_HINT}");
                 return 127;
             }
-            let cur = cx.st.ls_current(&env::var("PATH").unwrap_or_default());
+            let cur = cx.st.current();
             let nv = if cur == "system" {
-                system_node(cx).map(|x| x.1).unwrap_or_default()
+                cx.st.system_version().unwrap_or_default()
             } else {
                 cur.clone()
             };
@@ -202,15 +199,20 @@ fn run(cx: &mut Ctx, args: &[String]) -> i32 {
                 eprintln!("Usage: nvm {} <version>\n  {HELP_HINT}", args[0]);
                 return 127;
             }
-            let cur = cx.st.ls_current(&env::var("PATH").unwrap_or_default());
+            let cur = cx.st.current();
             if rest[0] == cur || cx.st.version(&rest[0]).as_deref() == Ok(cur.as_str()) {
                 eprintln!("Can not reinstall packages from the current version of node.");
                 return 2;
             }
             match cx.st.version(&rest[0]) {
                 Ok(v) if cx.st.is_installed(&v) => {
-                    npm::reinstall(&v, &cx.st.version_dir(&v).join("bin"), None);
-                    0
+                    if let Some(src_bin) = cx.st.bin_dir(&v) {
+                        npm::reinstall(&v, &src_bin, None);
+                        0
+                    } else {
+                        eprintln!("No system version of node or io.js detected.");
+                        3
+                    }
                 }
                 _ if rest[0] == "system" => {
                     eprintln!("No system version of node or io.js detected.");
@@ -398,8 +400,8 @@ fn cmd_which(cx: &mut Ctx, rest: &[String]) -> i32 {
     };
     match ver {
         Ok(v) if v == "system" => {
-            if let Some((p, _)) = system_node(cx) {
-                println!("{p}");
+            if let Some(p) = cx.st.system_node() {
+                println!("{}", p.display());
                 0
             } else {
                 eprintln!("System version of node not found.");
@@ -423,24 +425,6 @@ fn cmd_which(cx: &mut Ctx, rest: &[String]) -> i32 {
             1
         }
     }
-}
-/// First `node` on PATH outside `$NVM_DIR`; returns (path, version string).
-fn system_node(cx: &Ctx) -> Option<(String, String)> {
-    let path = env::var("PATH").unwrap_or_default();
-    let clean = pathedit::strip_path(&path, "/bin", &cx.nvm_dir);
-    for d in clean.split(':') {
-        let n = Path::new(d).join("node");
-        if n.is_file() {
-            let v = Command::new(&n)
-                .arg("--version")
-                .output()
-                .ok()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .unwrap_or_default();
-            return Some((n.to_string_lossy().into_owned(), v));
-        }
-    }
-    None
 }
 fn cmd_use(cx: &mut Ctx, rest: &[String]) -> i32 {
     let mut silent = false;
@@ -509,18 +493,18 @@ fn cmd_use(cx: &mut Ctx, rest: &[String]) -> i32 {
         }
     }
     match ver {
-        Ok(ref v) if v == "system" && !from_rc || matches!(&ver, Ok(v) if v == "system") => {
-            if system_node(cx).is_none() {
+        Ok(ref v) if v == "system" => {
+            if cx.st.system_node().is_none() {
                 if !silent {
                     eprintln!("System version of node not found.");
                 }
                 return 127;
             }
-            let sv = system_node(cx).map(|x| x.1).unwrap_or_default();
             let path = cx.ev.get("PATH").unwrap_or_default();
             let np = pathedit::strip_path(&path, "/bin", &cx.nvm_dir);
             let _ = cmd_deactivate(cx, &["--silent".to_string()]);
             if !silent {
+                let sv = cx.st.system_version().unwrap_or_default();
                 let npm = Command::new("npm")
                     .arg("--version")
                     .env("PATH", &np)
@@ -576,8 +560,7 @@ fn cmd_use(cx: &mut Ctx, rest: &[String]) -> i32 {
             cx.ev.export("NVM_INC", &format!("{vd}/include/node"));
             if env::var("NVM_SYMLINK_CURRENT").as_deref() == Ok("true") {
                 let cur = cx.st.dir.join("current");
-                let _ = fs::remove_file(&cur);
-                let _ = std::os::unix::fs::symlink(&vd, &cur);
+                let _ = Store::symlink_atomic(Path::new(&vd), &cur);
             }
             cx.ev.rehash();
             let mut ucmd = String::from("nvm use --delete-prefix");
@@ -818,8 +801,7 @@ fn cmd_alias(cx: &mut Ctx, rest: &[String]) -> i32 {
         if pre == Err("N/A") {
             eprintln!("! WARNING: Version '{t}' does not exist.");
         }
-        let _ = fs::create_dir_all(cx.st.dir.join("alias"));
-        if fs::write(cx.st.alias_path(&name), format!("{t}\n")).is_err() {
+        if cx.st.write_alias(&name, &t).is_err() {
             return 1;
         }
         // upstream formats with the resolution computed *before* the alias was written
@@ -831,7 +813,7 @@ fn cmd_alias(cx: &mut Ctx, rest: &[String]) -> i32 {
                 &t,
                 false,
                 Some(pre.unwrap_or_else(std::string::ToString::to_string)),
-                &cx.st.ls_current(&env::var("PATH").unwrap_or_default())
+                &cx.st.current()
             )
         );
         return 0;
@@ -911,21 +893,7 @@ fn alias_line_with(
         }
     };
     let colour = cx.pal.is_some();
-    let arrow = colors::paint(
-        &cx.pal.as_ref().map(|_| {
-            colors::Pal([
-                "0;90".into(),
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-            ])
-        }),
-        1,
-        "->",
-    );
-    let arrow = if colour { arrow } else { "->".into() };
+    let arrow = colors::arrow(&cx.pal);
     let name_c = if name.starts_with("lts/") {
         6
     } else {
@@ -961,30 +929,12 @@ fn alias_line_with(
 }
 
 fn print_alias(cx: &Ctx, name: &str, dest: &str) {
-    let cur = cx.st.ls_current(&env::var("PATH").unwrap_or_default());
+    let cur = cx.st.current();
     print_alias_cached(cx, name, dest, &cur);
 }
 
 fn print_alias_cached(cx: &Ctx, name: &str, dest: &str, cur: &str) {
     println!("{}", alias_line_with(cx, name, dest, false, None, cur));
-}
-fn walk_aliases(dir: &Path, prefix: &str, out: &mut Vec<String>) {
-    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
-        let n = e.file_name().to_string_lossy().into_owned();
-        let full = if prefix.is_empty() {
-            n.clone()
-        } else {
-            format!("{prefix}/{n}")
-        };
-        if e.path().is_dir() {
-            // upstream lists only top-level files and the `lts/` directory
-            if prefix.is_empty() && n == "lts" {
-                walk_aliases(&e.path(), &full, out);
-            }
-        } else {
-            out.push(full);
-        }
-    }
 }
 
 /// Upstream's `nvm_list_aliases` creates `alias/lts` before listing anything (errors ignored here).
@@ -994,10 +944,8 @@ fn ensure_lts_alias_dir(cx: &Ctx) {
 
 fn list_aliases(cx: &Ctx, pat: Option<&str>) {
     ensure_lts_alias_dir(cx);
-    let cur = cx.st.ls_current(&env::var("PATH").unwrap_or_default());
-    let mut names = vec![];
-    walk_aliases(&cx.st.dir.join("alias"), "", &mut names);
-    names.sort();
+    let cur = cx.st.current();
+    let names = cx.st.alias_names();
     let p = pat.unwrap_or("");
     let (lts, user): (Vec<_>, Vec<_>) = names.into_iter().partition(|n| n.starts_with("lts/"));
     let user: Vec<String> = user.into_iter().filter(|n| n.starts_with(p)).collect();
@@ -1031,24 +979,8 @@ fn list_aliases(cx: &Ctx, pat: Option<&str>) {
         }
         match val {
             None => {
-                let c = cx.pal.is_some();
-                let arrow = if c {
-                    colors::paint(
-                        &Some(colors::Pal([
-                            "0;90".into(),
-                            String::new(),
-                            String::new(),
-                            String::new(),
-                            String::new(),
-                            String::new(),
-                        ])),
-                        1,
-                        "->",
-                    )
-                } else {
-                    "->".into()
-                };
-                let tail = if c {
+                let arrow = colors::arrow(&cx.pal);
+                let tail = if cx.pal.is_some() {
                     colors::paint(&cx.pal, 5, "(default)")
                 } else {
                     "(default)".into()
@@ -1093,7 +1025,7 @@ fn cmd_ls(cx: &mut Ctx, rest: &[String]) -> i32 {
     let no_alias = rest.iter().any(|a| a == "--no-alias");
     cx.st.enable_listing_cache();
     let pat = rest.iter().find(|a| !a.starts_with("--") && !a.is_empty());
-    let cur = cx.st.ls_current(&env::var("PATH").unwrap_or_default());
+    let cur = cx.st.current();
     if pat.is_some_and(|p| p == "current") && cur == "none" {
         println!("->{:>13} *", "none");
         return 0;
@@ -1154,18 +1086,7 @@ fn cmd_ls(cx: &mut Ctx, rest: &[String]) -> i32 {
             format!(
                 "{} ({} {})",
                 colors::paint(&cx.pal, if cur == "system" { 3 } else { 2 }, &txt),
-                colors::paint(
-                    &Some(colors::Pal([
-                        "0;90".into(),
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                        String::new()
-                    ])),
-                    1,
-                    "->"
-                ),
+                colors::arrow(&cx.pal),
                 colors::paint(&cx.pal, 2, &sv)
             )
         } else {
@@ -1362,7 +1283,7 @@ fn cmd_ls_remote(cx: &mut Ctx, rest: &[String]) -> i32 {
         Ok(r) => r,
         Err(c) => return c,
     };
-    let cur = cx.st.ls_current(&env::var("PATH").unwrap_or_default());
+    let cur = cx.st.current();
     let node_alias = pat.as_deref() == Some("node");
     let pat_filter = if node_alias { None } else { pat.as_deref() };
     let mut sel = remote::filter(&rows, lts.as_deref(), pat_filter);
@@ -1564,20 +1485,26 @@ fn run_with(cx: &Ctx, ver: &str, cmd: &[String]) -> i32 {
         eprintln!("{at}: exec: -{opt}: invalid option\nexec: usage: exec [-cl] [-a name] [command [argument ...]] [redirection ...]");
         return 2;
     }
-    let vd = cx.st.version_dir(ver).to_string_lossy().into_owned();
-    let path = pathedit::change_path(
-        &env::var("PATH").unwrap_or_default(),
-        "/bin",
-        &vd,
-        &cx.nvm_dir,
-    );
-    let e = Command::new(&cmd[0])
-        .args(&cmd[1..])
-        .env("PATH", path)
-        .env("NVM_BIN", format!("{vd}/bin"))
-        .env("NVM_INC", format!("{vd}/include/node"))
-        .env("NODE_VERSION", ver)
-        .exec();
+    let mut proc = Command::new(&cmd[0]);
+    proc.args(&cmd[1..]).env("NODE_VERSION", ver);
+    if ver == "system" {
+        let path = pathedit::strip_path(&env::var("PATH").unwrap_or_default(), "/bin", &cx.nvm_dir);
+        proc.env("PATH", path)
+            .env_remove("NVM_BIN")
+            .env_remove("NVM_INC");
+    } else {
+        let vd = cx.st.version_dir(ver).to_string_lossy().into_owned();
+        let path = pathedit::change_path(
+            &env::var("PATH").unwrap_or_default(),
+            "/bin",
+            &vd,
+            &cx.nvm_dir,
+        );
+        proc.env("PATH", path)
+            .env("NVM_BIN", format!("{vd}/bin"))
+            .env("NVM_INC", format!("{vd}/include/node"));
+    }
+    let e = proc.exec();
     match e.kind() {
         std::io::ErrorKind::NotFound if !c.contains('/') => {
             eprintln!("{at}: exec: {c}: not found");
@@ -1772,7 +1699,7 @@ fn cmd_debug(cx: &mut Ctx) -> i32 {
     if !osv.is_empty() {
         eprintln!("OS version: {osv}");
     }
-    let cur = cx.st.ls_current(&env::var("PATH").unwrap_or_default());
+    let cur = cx.st.current();
     eprintln!("nvm current: {cur}");
     for (label, tool) in [
         ("which node", "node"),

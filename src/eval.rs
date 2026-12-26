@@ -6,13 +6,13 @@ use std::{env, fs};
 #[derive(Debug, Default)]
 pub struct Eval {
     pub shell: String,
-    pub buf: String,
+    buf: String,
     /// Values queued for export, so later steps in the same invocation see them (None = queued unset).
     vars: HashMap<String, Option<String>>,
 }
 
 /// Single-quotes `v` for POSIX shells.
-pub fn q(v: &str) -> String {
+fn q(v: &str) -> String {
     format!("'{}'", v.replace('\'', "'\\''"))
 }
 
@@ -62,37 +62,42 @@ impl Eval {
             _ => "hash -r\n",
         };
     }
-}
 
-/// Writes queued shell statements to `$NVM_EVAL_FILE` (creating its directory), clears stale content when
-/// there is nothing to write, and prunes eval files of long-dead shells from `$NVM_DIR/.cache`.
-pub fn flush_eval(buf: &str) {
-    let Ok(f) = env::var("NVM_EVAL_FILE") else {
-        return;
-    };
-    let path = std::path::Path::new(&f);
-    if buf.is_empty() {
-        if fs::metadata(path).is_ok_and(|m| m.len() > 0) {
-            let _ = fs::write(path, "");
-        }
-        return;
+    pub fn push_raw(&mut self, stmt: &str) {
+        self.buf += stmt;
     }
-    if let Some(d) = path.parent() {
-        let _ = fs::create_dir_all(d);
-        if d.file_name().is_some_and(|n| n == ".cache") {
-            let day = std::time::Duration::from_secs(86_400);
-            for e in fs::read_dir(d).into_iter().flatten().flatten() {
-                let stale = e.file_name().to_string_lossy().starts_with("eval.")
-                    && e.metadata()
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|a| a > day);
-                if stale {
-                    let _ = fs::remove_file(e.path());
+
+    /// Writes queued shell statements to `$NVM_EVAL_FILE` (creating its directory), clears stale
+    /// content when there is nothing to write, and prunes eval files of long-dead shells from
+    /// `$NVM_DIR/.cache`.
+    pub fn flush(&self) {
+        let Ok(f) = env::var("NVM_EVAL_FILE") else {
+            return;
+        };
+        let path = std::path::Path::new(&f);
+        if self.buf.is_empty() {
+            if fs::metadata(path).is_ok_and(|m| m.len() > 0) {
+                let _ = fs::write(path, "");
+            }
+            return;
+        }
+        if let Some(d) = path.parent() {
+            let _ = fs::create_dir_all(d);
+            if d.file_name().is_some_and(|n| n == ".cache") {
+                let day = std::time::Duration::from_secs(86_400);
+                for e in fs::read_dir(d).into_iter().flatten().flatten() {
+                    let stale = e.file_name().to_string_lossy().starts_with("eval.")
+                        && e.metadata()
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .and_then(|t| t.elapsed().ok())
+                            .is_some_and(|a| a > day);
+                    if stale {
+                        let _ = fs::remove_file(e.path());
+                    }
                 }
             }
         }
+        let _ = fs::write(path, &self.buf);
     }
-    let _ = fs::write(path, buf);
 }

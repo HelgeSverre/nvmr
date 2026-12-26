@@ -139,6 +139,15 @@ pub fn paint(p: &Option<Pal>, i: usize, s: &str) -> String {
     }
 }
 
+/// Dim-grey arrow when colour is active, plain `->` otherwise.
+pub fn arrow(p: &Option<Pal>) -> &'static str {
+    if p.is_some() {
+        "\x1b[0;90m->\x1b[0m"
+    } else {
+        "->"
+    }
+}
+
 pub fn bold_current(p: &Pal) -> String {
     format!("1;{}", p.0[2].split(';').nth(1).unwrap_or("32"))
 }

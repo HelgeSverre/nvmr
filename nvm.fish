@@ -20,13 +20,33 @@ function nvm
     if test (count $argv) -lt 1
         set argv --help
     end
-    set -l f $NVM_DIR/.cache/eval.$fish_pid
+    set -l tmp 0
+    set -l f ""
+    if test -d "$NVM_DIR/.cache"; and test -w "$NVM_DIR/.cache"
+        set f "$NVM_DIR/.cache/eval.$fish_pid"
+    else if not test -d "$NVM_DIR/.cache"; and test -w "$NVM_DIR"
+        set f "$NVM_DIR/.cache/eval.$fish_pid"
+    else
+        set tmp 1
+        set -l tdir /tmp
+        if set -q TMPDIR; and test -n "$TMPDIR"
+            set tdir "$TMPDIR"
+        end
+        set f (command mktemp "$tdir/nvm-eval.XXXXXX" 2>/dev/null; or command mktemp "/tmp/nvm-eval.XXXXXX" 2>/dev/null)
+        if test -z "$f"
+            echo "nvm: could not create a temporary eval file (mktemp failed; check \$TMPDIR)" >&2
+            return 1
+        end
+    end
     set -l core (__nvmr_exe)
     env NVM_EVAL_FILE=$f NVM_SHELL=fish $core $argv
     set -l rc $status
     if test -s $f
         source $f
         : >$f
+    end
+    if test $tmp -eq 1
+        command rm -f $f
     end
     return $rc
 end

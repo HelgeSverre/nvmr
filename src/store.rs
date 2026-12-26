@@ -107,12 +107,26 @@ impl Store {
 
     /// Path of the first `node` on PATH that is not managed by nvm.
     pub fn system_node(&self) -> Option<PathBuf> {
-        let root = self.dir.clone();
         let path = std::env::var("PATH").unwrap_or_default();
-        path.split(':')
-            .filter(|d| !Path::new(d).starts_with(&root))
+        let clean = crate::pathedit::strip_path(&path, "/bin", &self.dir.to_string_lossy());
+        clean
+            .split(':')
             .map(|d| Path::new(d).join("node"))
             .find(|n| n.is_file())
+    }
+
+    pub fn system_bin(&self) -> Option<PathBuf> {
+        self.system_node()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+    }
+
+    /// Directory containing `node`/`npm` for `v` (resolves `"system"` via `PATH`).
+    pub fn bin_dir(&self, v: &str) -> Option<PathBuf> {
+        if v == "system" {
+            self.system_bin()
+        } else {
+            Some(self.version_dir(v).join("bin"))
+        }
     }
 
     pub fn system_version(&self) -> Option<String> {
@@ -124,7 +138,7 @@ impl Store {
         Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
     }
 
-    /// Versions with a cached tarball (`.cache/bin/node-vX-<os>-<arch>`), ascending.
+    /// Versions with a verified cached tarball (`.cache/bin/node-vX-<os>-<arch>/<slug>.tar.xz`), ascending.
     pub fn cached(&self) -> Vec<(Ver, String)> {
         let mut out: Vec<(Ver, String)> = fs::read_dir(self.dir.join(".cache/bin"))
             .into_iter()
@@ -132,6 +146,9 @@ impl Store {
             .flatten()
             .filter_map(|e| {
                 let n = e.file_name().into_string().ok()?;
+                if !e.path().join(format!("{n}.tar.xz")).is_file() {
+                    return None;
+                }
                 let v = n.strip_prefix("node-")?.split('-').next()?.to_string();
                 Some((parse_ver(&v)?, v))
             })
@@ -153,6 +170,43 @@ impl Store {
         self.dir.join("alias").join(name)
     }
 
+    /// Atomically write `content` to `path` via a sibling temp file + `rename`.
+    fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+        let tmp = parent.join(format!(".tmp-{fname}-{}", std::process::id()));
+        if let Err(e) = fs::write(&tmp, content) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub fn write_alias(&self, name: &str, value: &str) -> std::io::Result<()> {
+        Self::write_atomic(&self.alias_path(name), &format!("{value}\n"))
+    }
+
+    /// Atomically replace a symlink at `link` pointing to `target` via a sibling temp symlink + `rename`.
+    #[cfg(unix)]
+    pub fn symlink_atomic(target: &Path, link: &Path) -> std::io::Result<()> {
+        let parent = link.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let fname = link.file_name().and_then(|n| n.to_str()).unwrap_or("link");
+        let tmp = parent.join(format!(".tmp-{fname}-{}", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        std::os::unix::fs::symlink(target, &tmp)?;
+        if let Err(e) = fs::rename(&tmp, link) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// First non-blank, comment-stripped line of an alias file.
     pub fn read_alias(&self, name: &str) -> Option<String> {
         let s = fs::read_to_string(self.alias_path(name)).ok()?;
@@ -162,6 +216,35 @@ impl Store {
             .map(String::from)
     }
 
+    /// Sorted top-level and `lts/*` alias names, skipping atomic-write `.tmp-*` files.
+    pub fn alias_names(&self) -> Vec<String> {
+        fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
+            for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if n.starts_with(".tmp-") {
+                    continue;
+                }
+                let full = if prefix.is_empty() {
+                    n.clone()
+                } else {
+                    format!("{prefix}/{n}")
+                };
+                if e.path().is_dir() {
+                    // upstream lists only top-level files and the `lts/` directory
+                    if prefix.is_empty() && n == "lts" {
+                        walk(&e.path(), &full, out);
+                    }
+                } else {
+                    out.push(full);
+                }
+            }
+        }
+        let mut names = vec![];
+        walk(&self.dir.join("alias"), "", &mut names);
+        names.sort();
+        names
+    }
+
     /// §4.2. Returns Some(target) after >=1 hop (`∞` on cycle), None when no alias.
     pub fn lts_minus(&self, n: usize) -> Option<String> {
         let mut names: Vec<String> = fs::read_dir(self.dir.join("alias/lts"))
@@ -169,7 +252,7 @@ impl Store {
             .flatten()
             .flatten()
             .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|n| n != "*")
+            .filter(|n| n != "*" && !n.starts_with(".tmp-"))
             .collect();
         names.sort();
         names
@@ -233,13 +316,22 @@ impl Store {
 
     /// §4.3 `nvm_version`: Ok(resolved) or Err("N/A" | "∞").
     pub fn version(&self, pattern: &str) -> Result<String, &'static str> {
+        let mut seen = Vec::new();
+        self.version_inner(pattern, &mut seen)
+    }
+
+    fn version_inner(&self, pattern: &str, seen: &mut Vec<String>) -> Result<String, &'static str> {
         if pattern.is_empty() || pattern == "current" {
-            return Ok(self.ls_current(&std::env::var("PATH").unwrap_or_default()));
+            return Ok(self.current());
         }
+        if seen.iter().any(|s| s == pattern) {
+            return Err("∞");
+        }
+        seen.push(pattern.to_string());
         let pattern = match pattern {
             // upstream's `nvm_version` maps `node` to `stable` before any alias lookup
-            "node" | "node-" | "stable" => return self.stable_or_unstable(true),
-            "unstable" => return self.stable_or_unstable(false),
+            "node" | "node-" | "stable" => return self.stable_or_unstable(true, seen),
+            "unstable" => return self.stable_or_unstable(false, seen),
             "iojs" | "iojs-" => {
                 return self
                     .installed_flavour(false, true)
@@ -262,12 +354,12 @@ impl Store {
         let p = ensure_v(pattern);
         if pattern.starts_with("lts/-") {
             return match self.resolve_alias(pattern) {
-                Some(t) => self.version(&t),
+                Some(t) => self.version_inner(&t, seen),
                 None => Err("N/A"),
             };
         }
         if self.alias_path(pattern).is_file() {
-            return self.version_via_alias(pattern);
+            return self.version_via_alias(pattern, seen);
         }
         if parse_ver(&p).is_some() {
             // an exact `vX.Y.Z` is node first, else the io.js build of that number
@@ -282,7 +374,11 @@ impl Store {
         self.match_partial(&p).ok_or("N/A")
     }
 
-    fn version_via_alias(&self, name: &str) -> Result<String, &'static str> {
+    fn version_via_alias(
+        &self,
+        name: &str,
+        seen: &mut Vec<String>,
+    ) -> Result<String, &'static str> {
         match self.resolve_alias(name) {
             Some(t) if t == "∞" => Err("∞"),
             Some(t) if t == "system" => {
@@ -292,7 +388,7 @@ impl Store {
                     Err("N/A")
                 }
             }
-            Some(t) => self.version(&t),
+            Some(t) => self.version_inner(&t, seen),
             None => Err("N/A"),
         }
     }
@@ -308,13 +404,27 @@ impl Store {
     }
 
     /// `stable` / `unstable`: a user alias file of that name wins, else the implicit alias.
-    fn stable_or_unstable(&self, stable: bool) -> Result<String, &'static str> {
+    fn stable_or_unstable(
+        &self,
+        stable: bool,
+        seen: &mut Vec<String>,
+    ) -> Result<String, &'static str> {
         let name = if stable { "stable" } else { "unstable" };
         if self.alias_path(name).is_file() {
-            return self.version_via_alias(name);
+            if seen.last().map(String::as_str) != Some(name) {
+                if seen.iter().any(|s| s == name) {
+                    return Err("∞");
+                }
+                seen.push(name.to_string());
+            }
+            return self.version_via_alias(name, seen);
         }
         let (maj, min) = self.implicit_minor(stable).ok_or("N/A")?;
         self.match_partial(&format!("{maj}.{min}")).ok_or("N/A")
+    }
+
+    pub fn current(&self) -> String {
+        self.ls_current(&std::env::var("PATH").unwrap_or_default())
     }
 
     pub fn ls_current(&self, path_env: &str) -> String {
@@ -449,6 +559,36 @@ mod tests {
         fs::write(st.dir.join("alias/lts/iron"), "v20.11.1\n").unwrap();
         assert_eq!(st.resolve_alias("lts/-1").as_deref(), Some("v18.20.8"));
         assert_eq!(st.version("lts/-1").as_deref(), Ok("v18.20.8"));
+
+        // Normalized and stable->node cycles must return Err("∞") instead of overflowing stack.
+        fs::write(st.dir.join("alias/v20"), "20\n").unwrap();
+        assert_eq!(st.version("v20"), Err("∞"));
+        fs::write(st.dir.join("alias/stable"), "node\n").unwrap();
+        assert_eq!(st.version("stable"), Err("∞"));
+        assert_eq!(st.version("node"), Err("∞"));
+        fs::write(st.dir.join("alias/cyc_a"), "22\n").unwrap();
+        fs::write(st.dir.join("alias/v22"), "cyc_a\n").unwrap();
+        assert_eq!(st.version("cyc_a"), Err("∞"));
+
+        let _ = fs::remove_dir_all(&st.dir);
+    }
+
+    #[test]
+    fn cached_requires_verified_tarball_file() {
+        let st = tmp("cached");
+        let empty = st.dir.join(".cache/bin/node-v22.99.0-linux-arm64");
+        let part_only = st.dir.join(".cache/bin/node-v22.98.0-linux-arm64");
+        let complete = st.dir.join(".cache/bin/node-v22.12.0-linux-arm64");
+        fs::create_dir_all(&empty).unwrap();
+        fs::create_dir_all(&part_only).unwrap();
+        fs::write(
+            part_only.join("node-v22.98.0-linux-arm64.tar.xz.part"),
+            b"x",
+        )
+        .unwrap();
+        fs::create_dir_all(&complete).unwrap();
+        fs::write(complete.join("node-v22.12.0-linux-arm64.tar.xz"), b"x").unwrap();
+        assert_eq!(st.cached(), vec![((22, 12, 0), "v22.12.0".to_string())]);
         let _ = fs::remove_dir_all(&st.dir);
     }
 
