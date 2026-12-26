@@ -16,6 +16,6 @@ nvm use 20 >/dev/null; nvm deactivate
 echo "deact: node="(command -v node; or echo none)" bin="(set -q NVM_BIN; and echo $NVM_BIN; or echo unset)
 nvm use default --silent; echo "default: v="(node -v)
 echo "path entries with nvm: "(string match -r '^/tmp/sh/versions' $PATH | count)
-nvm unload; echo "unload: "(type -q nvm; and echo present; or echo gone)
+nvm unload; echo "unload: "(type -q nvm; and echo present; or echo gone)" cd_hook="(functions -q __nvm_cd; and echo present; or echo gone)
 FEOF
 env -i HOME=/root TERM=dumb PATH=/usr/local/bin:/usr/bin:/bin NVM_DIR=/tmp/sh fish /tmp/t.fish 2>&1

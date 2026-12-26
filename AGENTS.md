@@ -9,7 +9,8 @@ A native drop-in replacement for nvm (parity target: upstream nvm v0.40.8). The 
   there is a concrete reason that a module cannot solve. The two binaries exist for startup latency only:
   `nvmr` (all logic, links libc only) and `src/bin/nvmr-fetch.rs` (HTTPS, checksum, extraction).
 - `nvm.sh` / `nvm.fish` are thin shell integrations; `install.sh` installs a bundle built by `scripts/bundle.sh`.
-- `scripts/` holds the parity harness; `bench/` holds the benchmark and profiling harness.
+- `scripts/` holds dev/build/gate entrypoints (`d.sh`, `bundle.sh`, `verify.sh`); `tests/` holds the parity
+  harness (`all.sh`, `compare.sh`, `integration/`, `scenarios/`); `bench/` holds the benchmark and profiling harness.
 
 ## Running things
 
@@ -20,7 +21,7 @@ A native drop-in replacement for nvm (parity target: upstream nvm v0.40.8). The 
   cargo's mtime check. Parallel workers use separate build volumes: `NVMR_TARGET_VOL=<name> scripts/d.sh ...`.
 - Gate: `scripts/verify.sh` (clean build, rustfmt, clippy `-D warnings`, unit tests, every scenario diffed against
   upstream, colour, bash/zsh/fish, read-only, Ctrl-C, portability) must end `ALL GREEN` before you report a change as
-  done. A behaviour change comes with a scenario (`scripts/scenario*.sh`, compared by `scripts/compare.sh`) that
+  done. A behaviour change comes with a scenario (`tests/scenarios/scenario*.sh`, compared by `tests/compare.sh`) that
   shows it matches upstream. Scenario helper servers must be started as `cmd & SRV_PID=$!`.
 
 ## Code

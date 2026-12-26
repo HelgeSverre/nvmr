@@ -37,9 +37,12 @@ F=/src/target/release/nvmr-fetch
 $F install $NVM_NODEJS_ORG_MIRROR $V $NVM_DIR --dest=$NVM_DIR/versions/node/$V --no-progress >/tmp/si.out 2>&1 &
 PID=$!; sleep 3; kill -INT $PID; wait $PID; echo "download interrupted rc=$?"
 ls -l $NVM_DIR/.cache/bin/$SLUG/ | awk 'NR>1{print $5, $9}'
-# 2) resume to completion (fast now)
+# 2) resume to completion (fast now); must reuse `.part` via Range without dropping cache
 DELAY=0 pkill -f slow.py; (cd /srv2 && DELAY=0 exec python3 /tmp/slow.py >/dev/null 2>&1 &); sleep 0.5; up
-$F install $NVM_NODEJS_ORG_MIRROR $V $NVM_DIR --dest=$NVM_DIR/versions/node/$V --no-progress 2>&1 | tail -3; echo "resume rc=${PIPESTATUS[0]}"
+$F install $NVM_NODEJS_ORG_MIRROR $V $NVM_DIR --dest=$NVM_DIR/versions/node/$V --no-progress >/tmp/si-resume.out 2>&1
+rc=$?
+grep -q 'Removing the broken local cache' /tmp/si-resume.out && { echo "FAIL: resume dropped partial cache"; exit 1; }
+tail -3 /tmp/si-resume.out; echo "resume rc=$rc"
 ls $NVM_DIR/versions/node/$V/bin; echo "cached tarball kept: $(ls $NVM_DIR/.cache/bin/$SLUG | tr '\n' ' ')"
 # 3) interrupt extraction after a fresh download in the same process.
 # The download handler must clean up the extraction tree when its role changes.

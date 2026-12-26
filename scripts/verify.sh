@@ -4,7 +4,7 @@ set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 V="nvmr-verify-$$"
 docker volume create "$V-target" >/dev/null
-docker run --rm -v "$ROOT":/src -v "$V-target":/src/target -v nvmr-cargo:/usr/local/cargo/registry nvmr-dev bash /src/scripts/all.sh
+docker run --rm -v "$ROOT":/src -v "$V-target":/src/target -v nvmr-cargo:/usr/local/cargo/registry nvmr-dev bash /src/tests/all.sh
 rc=$?
 docker volume rm "$V-target" >/dev/null 2>&1
 exit $rc
